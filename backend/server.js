@@ -57,14 +57,35 @@ const __dirname = path.dirname(__filename);
 const uploadsDir = path.join(__dirname, 'uploads');
 fs.mkdirSync(uploadsDir, { recursive: true });
 
+
+app.get('/', (req, res) => {
+  res.json({
+    success: true,
+    message: 'G4 Delivery API is running',
+    version: '1.0.0',
+    documentation: 'G4 Delivery API'
+  });
+});
 // Static files for uploads
 app.use('/uploads', express.static(uploadsDir));
 
 // Health check
-app.get('/api/health', (req, res) => {
-  res.json({ success: true, message: 'G4 Delivery API is running' });
-});
+app.get('/api/health', async (req, res) => {
+  try {
+    await pool.query('SELECT 1');
 
+    res.json({
+      success: true,
+      message: 'G4 Delivery API is running',
+      database: 'connected',
+    });
+  } catch (error) {
+    res.status(503).json({
+      success: false,
+      message: 'Database connection failed',
+    });
+  }
+});
 // Mount routes
 app.use('/api/auth', authRoutes);
 app.use('/api/dashboard', dashboardRoutes);

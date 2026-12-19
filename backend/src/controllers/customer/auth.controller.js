@@ -124,7 +124,7 @@ export const forgotPassword = async (req, res, next) => {
       }
     }
 
-    res.json({ success: true, message: 'If the email exists, a reset link has been sent' });
+    res.json({ success: true, message: 'If the email exists, reset instructions have been sent' });
   } catch (err) { next(err); }
 };
 

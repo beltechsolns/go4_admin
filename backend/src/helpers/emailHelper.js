@@ -12,33 +12,40 @@ const transporter = nodemailer.createTransport({
 
 export const FROM_EMAIL = process.env.EMAIL_FROM || process.env.EMAIL_USER || 'G4 Delivery <no-reply@gmail.com>';
 
-export const APP_BASE_URL = process.env.APP_BASE_URL || 'https://go4-app.example.com';
-
 /**
- * Send a password reset email containing a link the user can open to reset their password.
+ * Send a password reset email with a copyable code and a reset link.
  */
 export async function sendPasswordResetEmail({ to, resetToken, resetUrl }) {
-  const link = resetUrl || `${APP_BASE_URL}/reset-password?token=${resetToken}`;
+  // Customer resets use the in-app code-entry flow. Admin resets pass an
+  // explicit web reset URL from the admin auth controller.
+  const link = resetUrl || null;
 
   const info = await transporter.sendMail({
     from: FROM_EMAIL,
     to,
     subject: 'Reset your G4 Delivery password',
-    text: `Hello,\n\nWe received a request to reset your G4 Delivery password.\n\nClick the link below to choose a new password (valid for 30 minutes):\n\n${link}\n\nIf you did not request this, you can safely ignore this email.\n\n— G4 Delivery`,
+    text: `Hello,\n\nWe received a request to reset your G4 Delivery password.\n\nReset code: ${resetToken}\n\nIn the G4 Delivery app, enter this code to choose a new password. The code is valid for 30 minutes and can only be used once.${link ? `\n\nYou can also use this reset link:\n${link}` : ''}\n\nIf you did not request this, you can safely ignore this email.\n\n— G4 Delivery`,
     html: `
       <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; background: #F4F7FE; border-radius: 12px;">
         <div style="background: #ffffff; padding: 28px; border-radius: 12px;">
           <h2 style="margin: 0 0 12px; color: #1B2559;">Reset your password</h2>
           <p style="margin: 0 0 20px; color: #64748b; font-size: 14px; line-height: 1.6;">
-            We received a request to reset your G4 Delivery password. Click the button below to choose a new password (valid for 30 minutes).
+            We received a request to reset your G4 Delivery password. Copy the code below into the G4 Delivery app to choose a new password. It is valid for 30 minutes and can only be used once.
           </p>
-          <a href="${link}" style="display: inline-block; background: #F25C22; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 10px; font-weight: bold; font-size: 14px;">
-            Reset password
-          </a>
-          <p style="margin: 24px 0 0; color: #A3AED0; font-size: 12px; line-height: 1.6;">
-            If the button doesn't work, copy this link into your browser:<br>
-            <span style="word-break: break-all;">${link}</span>
-          </p>
+          <div style="margin: 0 0 20px; padding: 16px; border-radius: 10px; background: #F4F7FE; text-align: center;">
+            <div style="margin-bottom: 6px; color: #64748b; font-size: 12px;">Your reset code</div>
+            <div style="color: #1B2559; font-family: monospace; font-size: 16px; font-weight: bold; letter-spacing: 1px; word-break: break-all;">${resetToken}</div>
+          </div>
+          ${link ? `
+            <p style="margin: 0 0 16px; color: #64748b; font-size: 13px;">Or use the reset link:</p>
+            <a href="${link}" style="display: inline-block; background: #F25C22; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 10px; font-weight: bold; font-size: 14px;">
+              Reset password
+            </a>
+            <p style="margin: 24px 0 0; color: #A3AED0; font-size: 12px; line-height: 1.6;">
+              If the button doesn't work, copy this link into your browser:<br>
+              <span style="word-break: break-all;">${link}</span>
+            </p>
+          ` : ''}
           <p style="margin: 20px 0 0; color: #A3AED0; font-size: 12px;">
             If you did not request this, you can safely ignore this email.
           </p>
