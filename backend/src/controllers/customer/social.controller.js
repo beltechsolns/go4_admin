@@ -103,7 +103,7 @@ export const googleLogin = async (req, res, next) => {
       return res.status(503).json({ success: false, message: 'Google sign-in is not configured' });
 
     const ticket = await googleClient.verifyIdToken({
-      id_token,
+      idToken: id_token,
       audience: googleClientId,
     });
 
