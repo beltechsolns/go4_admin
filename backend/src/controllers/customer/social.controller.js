@@ -3,7 +3,10 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { query } from '../../config/db.js';
-import { syncCustomerToAdmin } from '../../helpers/adminSync.js';
+import {
+  syncCustomerToAdmin,
+  syncRiderToAdmin,
+} from '../../helpers/adminSync.js';
 
 const googleClient = new OAuth2Client();
 
