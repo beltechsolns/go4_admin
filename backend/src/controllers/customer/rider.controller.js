@@ -621,6 +621,55 @@ export const completeDelivery = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+export const arriveOrder = async (req, res, next) => {
+  try {
+    const riderId = await resolveRiderId(req.user.id);
+    if (!riderId) return res.status(404).json({ success: false, message: 'Rider profile not found' });
+
+    const { rows } = await query(
+      "SELECT * FROM customer_orders WHERE id = $1 AND rider_id = $2",
+      [req.params.id, riderId]
+    );
+    if (!rows.length) return res.status(400).json({ success: false, message: 'Order not found' });
+
+    const order = rows[0];
+    if (order.status !== 'in_transit')
+      return res.status(400).json({ success: false, message: 'Order must be in transit to mark as arrived' });
+
+    if (order.delivery_group_id) {
+      await query(
+        "UPDATE customer_orders SET status = 'arrived', updated_at = NOW() WHERE delivery_group_id = $1 AND rider_id = $2 AND status = 'in_transit'",
+        [order.delivery_group_id, riderId]
+      );
+    } else {
+      await query(
+        "UPDATE customer_orders SET status = 'arrived', updated_at = NOW() WHERE id = $1",
+        [req.params.id]
+      );
+    }
+
+    if (order.user_id) {
+      notifyUser(order.user_id, {
+        title: 'Rider Arrived',
+        message: `Your rider has arrived at your location for "${order.order_name}". Please confirm receipt.`,
+        data: { type: 'order_status', order_id: order.id, status: 'arrived' },
+      });
+
+      try {
+        const { rows: user } = await query('SELECT name, email FROM users WHERE id = $1', [order.user_id]);
+        if (user.length && user[0].email) {
+          await sendOrderStatusEmail({ to: user[0].email, name: user[0].name, order, status: 'arrived' });
+        }
+      } catch (e) {
+        console.error('[OrderEmail] Arrived notification failed:', e.message);
+      }
+    }
+
+    order.orderName = order.order_name;
+    res.json({ success: true, message: 'Marked as arrived', data: order });
+  } catch (err) { next(err); }
+};
+
 export const updateLocation = async (req, res, next) => {
   try {
     const { latitude, longitude } = req.body;
