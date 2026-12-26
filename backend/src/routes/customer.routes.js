@@ -141,6 +141,7 @@ router.put('/rider/orders/:id/reject', customerAuth, roleMiddleware(['rider']), 
 router.put('/rider/orders/:id/pickup', customerAuth, roleMiddleware(['rider']), rider.pickupOrder);
 router.put('/rider/orders/:id/start', customerAuth, roleMiddleware(['rider']), rider.startDelivery);
 router.put('/rider/orders/:id/complete', customerAuth, roleMiddleware(['rider']), rider.completeDelivery);
+router.put('/rider/orders/:id/arrive', customerAuth, roleMiddleware(['rider']), rider.arriveOrder);
 router.post('/rider/location', customerAuth, roleMiddleware(['rider']), rider.updateLocation);
 router.put('/rider/location', customerAuth, roleMiddleware(['rider']), rider.updateLocation);
 router.get('/rider/notifications', customerAuth, roleMiddleware(['rider']), notifications.getNotifications);
