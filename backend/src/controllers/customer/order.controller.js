@@ -437,6 +437,7 @@ export const trackOrder = async (req, res, next) => {
     let eta_minutes = null;
     let arrived = false;
     let route = null;
+    let estimate_source = null;
 
     if (rider && rider.current_lat != null && rider.current_lng != null) {
       const riderLat = parseFloat(rider.current_lat);
@@ -451,82 +452,56 @@ export const trackOrder = async (req, res, next) => {
       const storeLat = storeRows.length ? parseFloat(storeRows[0].latitude) : null;
       const storeLng = storeRows.length ? parseFloat(storeRows[0].longitude) : null;
 
+      const estimateLeg = async (destLat, destLng, legLabel, destinationLabel) => {
+        const directions = await getRouteDirections(riderLat, riderLng, destLat, destLng);
+        if (directions) {
+          return {
+            ...directions,
+            steps: directions.steps.map((step) => ({
+              ...step,
+              instruction: step.maneuver === 'depart'
+                ? `Head to ${destinationLabel}`
+                : step.maneuver === 'arrive'
+                  ? `Arrived at ${destinationLabel}`
+                  : step.instruction,
+              leg: legLabel,
+            })),
+          };
+        }
+        const straightLineDistance = haversineKm(riderLat, riderLng, destLat, destLng);
+        if (straightLineDistance == null) return null;
+        return {
+          distance_km: Number(straightLineDistance.toFixed(2)),
+          duration_minutes: computeEtaMinutes(straightLineDistance),
+          source: 'straight_line',
+          geometry: null,
+          steps: [],
+        };
+      };
+
       if (order.status === 'accepted') {
         // Rider heading to restaurant to pick up
-        if (storeLat && storeLng) {
-          const url = `http://router.project-osrm.org/route/v1/driving/${riderLng},${riderLat};${storeLng},${storeLat}?overview=full&geometries=geojson&steps=true`;
-          try {
-            const res2 = await fetch(url);
-            const data = await res2.json();
-            if (data.routes && data.routes.length) {
-              const r = data.routes[0];
-              route = {
-                geometry: r.geometry,
-                distance_km: parseFloat((r.distance / 1000).toFixed(2)),
-                duration_minutes: Math.max(1, Math.round(r.duration / 60)),
-                steps: r.legs[0].steps.map(s => ({
-                  instruction: s.maneuver.type === 'depart' ? `Head to ${storeName}`
-                    : s.maneuver.type === 'arrive' ? `Arrived at ${storeName}`
-                    : `${s.maneuver.modifier || ''} on ${s.name || 'road'}`.trim(),
-                  distance_km: parseFloat((s.distance / 1000).toFixed(2)),
-                  duration_minutes: Math.max(1, Math.round(s.duration / 60)),
-                  maneuver: s.maneuver.type,
-                  leg: `Pickup at ${storeName}`,
-                })),
-              };
-              distance_km = route.distance_km;
-              eta_minutes = route.duration_minutes;
-            }
-          } catch (e) {
-            console.error('[OSRM] Pickup route failed:', e.message);
-          }
-          // Fallback to haversine
-          if (!route) {
-            distance_km = haversineKm(riderLat, riderLng, storeLat, storeLng);
-            eta_minutes = computeEtaMinutes(distance_km);
-          }
+        if (storeLat != null && storeLng != null) {
+          route = await estimateLeg(storeLat, storeLng, `Pickup at ${storeName}`, storeName);
         }
       } else if (order.status === 'picked_up' || order.status === 'in_transit') {
         // Rider heading to customer
         const destLat = parseFloat(order.delivery_lat);
         const destLng = parseFloat(order.delivery_lng);
-        if (destLat && destLng) {
-          const url = `http://router.project-osrm.org/route/v1/driving/${riderLng},${riderLat};${destLng},${destLat}?overview=full&geometries=geojson&steps=true`;
-          try {
-            const res2 = await fetch(url);
-            const data = await res2.json();
-            if (data.routes && data.routes.length) {
-              const r = data.routes[0];
-              route = {
-                geometry: r.geometry,
-                distance_km: parseFloat((r.distance / 1000).toFixed(2)),
-                duration_minutes: Math.max(1, Math.round(r.duration / 60)),
-                steps: r.legs[0].steps.map(s => ({
-                  instruction: s.maneuver.type === 'depart' ? 'Head to customer'
-                    : s.maneuver.type === 'arrive' ? 'Arrive at customer'
-                    : `${s.maneuver.modifier || ''} on ${s.name || 'road'}`.trim(),
-                  distance_km: parseFloat((s.distance / 1000).toFixed(2)),
-                  duration_minutes: Math.max(1, Math.round(s.duration / 60)),
-                  maneuver: s.maneuver.type,
-                  leg: 'Deliver to customer',
-                })),
-              };
-              distance_km = route.distance_km;
-              eta_minutes = route.duration_minutes;
-            }
-          } catch (e) {
-            console.error('[OSRM] Delivery route failed:', e.message);
-          }
-          // Fallback to haversine
-          if (!route) {
-            distance_km = haversineKm(riderLat, riderLng, destLat, destLng);
-            eta_minutes = computeEtaMinutes(distance_km);
-          }
+        if (Number.isFinite(destLat) && Number.isFinite(destLng)) {
+          route = await estimateLeg(destLat, destLng, 'Deliver to customer', 'the customer');
         }
       } else if (order.status === 'arrived') {
         distance_km = 0;
         eta_minutes = 0;
+        estimate_source = 'arrived';
         arrived = true;
+      }
+
+      if (route) {
+        distance_km = route.distance_km;
+        eta_minutes = route.duration_minutes;
+        estimate_source = route.source;
       }
     }
 
@@ -565,8 +540,9 @@ export const trackOrder = async (req, res, next) => {
           : null,
         pickup_stops: pickupStops.length > 0 ? pickupStops : null,
         tracking: {
-          distance_km: distance_km ? parseFloat(distance_km.toFixed(2)) : null,
+          distance_km: distance_km != null ? parseFloat(distance_km.toFixed(2)) : null,
           eta_minutes,
+          estimate_source,
           arrived,
           message: !rider
             ? 'Waiting for a rider to accept the order'

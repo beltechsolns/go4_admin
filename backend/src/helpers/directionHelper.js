@@ -1,11 +1,14 @@
-const OSRM_BASE = 'http://router.project-osrm.org';
+const OSRM_BASE = 'https://router.project-osrm.org';
 
 export async function getRouteDirections(fromLat, fromLng, toLat, toLng) {
-  if (fromLat == null || fromLng == null || toLat == null || toLng == null) return null;
+  const coordinates = [fromLat, fromLng, toLat, toLng].map(Number);
+  if (!coordinates.every(Number.isFinite)) return null;
+  [fromLat, fromLng, toLat, toLng] = coordinates;
+  if (Math.abs(fromLat) > 90 || Math.abs(toLat) > 90 || Math.abs(fromLng) > 180 || Math.abs(toLng) > 180) return null;
 
   try {
     const url = `${OSRM_BASE}/route/v1/driving/${fromLng},${fromLat};${toLng},${toLat}?overview=full&geometries=geojson&steps=true`;
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) return null;
 
     const data = await res.json();
@@ -16,7 +19,8 @@ export async function getRouteDirections(fromLat, fromLng, toLat, toLng) {
 
     return {
       distance_km: parseFloat((route.distance / 1000).toFixed(2)),
-      duration_minutes: Math.max(1, Math.round(route.duration / 60)),
+      duration_minutes: route.duration <= 0 ? 0 : Math.max(1, Math.round(route.duration / 60)),
+      source: 'osrm',
       geometry: route.geometry,
       steps: step.steps.map(s => ({
         instruction: s.maneuver.type === 'depart'

@@ -1,8 +1,9 @@
-import { query } from '../../config/db.js';
+import { pool, query } from '../../config/db.js';
 import { resolveRiderId } from '../../helpers/riderHelper.js';
 import { sendOrderStatusEmail } from '../../helpers/emailHelper.js';
 import { notifyUser } from '../../helpers/notifyHelper.js';
-import { haversineKm } from '../../helpers/geoHelper.js';
+import { computeEtaMinutes, haversineKm } from '../../helpers/geoHelper.js';
+import { getRouteDirections } from '../../helpers/directionHelper.js';
 
 async function notifyOrderStatus(order, status) {
   try {
@@ -190,6 +191,15 @@ export const updateStatus = async (req, res, next) => {
 
 export const getAvailableOrders = async (req, res, next) => {
   try {
+    const riderId = await resolveRiderId(req.user.id);
+    let riderLocation = null;
+    if (riderId) {
+      const { rows: riderRows } = await query(
+        'SELECT current_lat, current_lng FROM riders WHERE id = $1',
+        [riderId]
+      );
+      if (riderRows.length) riderLocation = riderRows[0];
+    }
     const { page = 1, limit = 10 } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
 
@@ -230,6 +240,7 @@ export const getAvailableOrders = async (req, res, next) => {
     );
     const total = parseInt(totalResult.rows[0].total);
 
+    const routeEstimateTasks = [];
     // Enrich with store and user info
     for (const order of rows) {
       order.orderName = order.order_name;
@@ -240,6 +251,37 @@ export const getAvailableOrders = async (req, res, next) => {
         [order.store_ids]
       );
       order.stores = stores;
+
+      // Available orders are estimated from the rider's current position to
+      // the first pickup stop. The app uses this same stop for the card.
+      const pickup = stores[0];
+      const rawCoordinates = [
+        riderLocation?.current_lat,
+        riderLocation?.current_lng,
+        pickup?.latitude,
+        pickup?.longitude,
+      ];
+      const [riderLat, riderLng, pickupLat, pickupLng] = rawCoordinates.map(Number);
+      if (rawCoordinates.every((value) => value != null && value !== '') &&
+          [riderLat, riderLng, pickupLat, pickupLng].every(Number.isFinite)) {
+        routeEstimateTasks.push((async () => {
+          const route = await getRouteDirections(riderLat, riderLng, pickupLat, pickupLng);
+          if (route) {
+            order.distance_km = route.distance_km;
+            order.eta_minutes = route.duration_minutes;
+            order.estimate_source = route.source;
+            return;
+          }
+          const distanceKm = haversineKm(riderLat, riderLng, pickupLat, pickupLng);
+          order.distance_km = distanceKm == null ? null : Number(distanceKm.toFixed(2));
+          order.eta_minutes = computeEtaMinutes(distanceKm);
+          order.estimate_source = distanceKm == null ? null : 'straight_line';
+        })());
+      } else {
+        order.distance_km = null;
+        order.eta_minutes = null;
+        order.estimate_source = null;
+      }
 
       // Get user details
       if (order.user_id) {
@@ -284,6 +326,8 @@ export const getAvailableOrders = async (req, res, next) => {
       }
     }
 
+    await Promise.all(routeEstimateTasks);
+
     res.json({
       success: true,
       data: rows,
@@ -298,13 +342,20 @@ export const getActiveOrders = async (req, res, next) => {
     if (!riderId) return res.status(404).json({ success: false, message: 'Rider profile not found' });
 
     const { rows } = await query(
-      `SELECT co.id, co.order_name, co.total_price, co.delivery_address, co.pickup_address, co.notes, co.status, co.created_at,
+      `SELECT co.id, co.order_name, co.total_price, co.delivery_address, co.delivery_lat, co.delivery_lng,
+        co.pickup_address, co.pickup_sequence, co.delivery_group_id, co.store_id, co.notes, co.status, co.created_at,
+        s.name AS store_name, s.location AS store_location, s.latitude AS store_lat, s.longitude AS store_lng,
         u.name AS user_name, u.phone AS user_phone,
-        (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = co.id) AS items_count
+        (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = co.id) AS items_count,
+        COALESCE((SELECT JSON_AGG(JSON_BUILD_OBJECT(
+          'id', oi.id, 'product_id', oi.product_id, 'product_name', oi.product_name,
+          'quantity', oi.quantity, 'price', oi.price, 'product_image', oi.product_image
+        ) ORDER BY oi.id) FROM order_items oi WHERE oi.order_id = co.id), '[]'::json) AS items
       FROM customer_orders co
       LEFT JOIN users u ON u.id = co.user_id
+      LEFT JOIN stores s ON s.id = co.store_id
       WHERE co.rider_id = $1 AND co.status IN ('accepted','picked_up','in_transit','arrived')
-      ORDER BY co.created_at DESC`,
+      ORDER BY co.created_at DESC, co.delivery_group_id, co.pickup_sequence NULLS LAST`,
       [riderId]
     );
 
@@ -386,6 +437,7 @@ export const rejectOrder = async (req, res, next) => {
 };
 
 export const acceptOrder = async (req, res, next) => {
+  let client;
   try {
     const riderId = await resolveRiderId(req.user.id);
     if (!riderId) return res.status(404).json({ success: false, message: 'Rider profile not found' });
@@ -393,43 +445,75 @@ export const acceptOrder = async (req, res, next) => {
     const rawOrderId = String(req.params.id || '').trim();
     const numericCandidate = Number.parseInt(rawOrderId, 10);
     const isNumericId = rawOrderId !== '' && !Number.isNaN(numericCandidate) && String(numericCandidate) === rawOrderId;
+    const requestedFirstStoreId = req.body?.first_pickup_store_id;
 
-    let acceptedOrders = [];
+    // Lock the complete checkout group and accept it as one delivery job. The
+    // transaction prevents another rider from taking only part of the group.
+    client = await pool.connect();
+    await client.query('BEGIN');
 
+    let groupId = rawOrderId;
     if (isNumericId) {
-      // Try to atomically accept the whole delivery group (if the order belongs to one).
-      // This avoids a race where two riders read the order as pending and both attempt to accept.
-      const { rows: groupAccepted } = await query(
-        `WITH target AS (SELECT delivery_group_id FROM customer_orders WHERE id = $1)
-         UPDATE customer_orders SET status = 'accepted', rider_id = $2, updated_at = NOW()
-         WHERE delivery_group_id = (SELECT delivery_group_id FROM target) AND delivery_group_id IS NOT NULL AND status = 'pending'
-         RETURNING *`,
-        [numericCandidate, riderId]
+      const { rows: targetRows } = await client.query(
+        'SELECT delivery_group_id FROM customer_orders WHERE id = $1',
+        [numericCandidate]
       );
-
-      acceptedOrders = groupAccepted;
-
-      if (!acceptedOrders.length) {
-        // Fallback: accept the single order atomically
-        const { rows: single } = await query(
-          "UPDATE customer_orders SET status = 'accepted', rider_id = $1, updated_at = NOW() WHERE id = $2 AND status = 'pending' RETURNING *",
-          [riderId, numericCandidate]
-        );
-        acceptedOrders = single;
+      if (!targetRows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ success: false, message: 'Order not found' });
       }
-    } else {
-      // Grouped order IDs are stored as delivery_group_id strings, not integers.
-      const { rows: groupAccepted } = await query(
-        "UPDATE customer_orders SET status = 'accepted', rider_id = $1, updated_at = NOW() WHERE delivery_group_id = $2 AND status = 'pending' RETURNING *",
-        [riderId, rawOrderId]
-      );
-      acceptedOrders = groupAccepted;
+      groupId = targetRows[0].delivery_group_id;
     }
 
-    if (!acceptedOrders.length) return res.status(400).json({ success: false, message: 'Order not available' });
+    const selectSql = isNumericId && !groupId
+      ? 'SELECT * FROM customer_orders WHERE id = $1 ORDER BY id FOR UPDATE'
+      : 'SELECT * FROM customer_orders WHERE delivery_group_id = $1 ORDER BY id FOR UPDATE';
+    const selectValue = isNumericId && !groupId ? numericCandidate : groupId;
+    const { rows: lockedOrders } = await client.query(selectSql, [selectValue]);
+
+    if (!lockedOrders.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Order group not found' });
+    }
+    if (lockedOrders.some(order => order.status !== 'pending')) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, message: 'This delivery is no longer available' });
+    }
+
+    const firstOrder = lockedOrders[0];
+    const sameDestination = lockedOrders.every(order =>
+      order.user_id === firstOrder.user_id &&
+      order.delivery_address === firstOrder.delivery_address &&
+      String(order.delivery_lat ?? '') === String(firstOrder.delivery_lat ?? '') &&
+      String(order.delivery_lng ?? '') === String(firstOrder.delivery_lng ?? '')
+    );
+    if (!sameDestination) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, message: 'Orders in this delivery group do not share one customer destination' });
+    }
+
+    const storeIds = [...new Set(lockedOrders.map(order => order.store_id))];
+    const selectedStoreId = requestedFirstStoreId == null || requestedFirstStoreId === ''
+      ? null
+      : Number(requestedFirstStoreId);
+    if (selectedStoreId != null && (!Number.isInteger(selectedStoreId) || !storeIds.includes(selectedStoreId))) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'first_pickup_store_id must belong to this delivery' });
+    }
+
+    const { rows: acceptedOrders } = await client.query(
+      "UPDATE customer_orders SET status = 'accepted', rider_id = $1, pickup_sequence = array_position($3::int[], store_id), updated_at = NOW() WHERE id = ANY($2::int[]) AND status = 'pending' RETURNING *",
+      [riderId, lockedOrders.map(order => order.id), selectedStoreId == null
+        ? storeIds
+        : [selectedStoreId, ...storeIds.filter(id => id !== selectedStoreId)]]
+    );
+    if (acceptedOrders.length !== lockedOrders.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, message: 'Delivery could not be accepted as a complete group' });
+    }
+    await client.query('COMMIT');
 
     // Build pickup route from store locations
-    const storeIds = [...new Set(acceptedOrders.map(o => o.store_id))];
     const { rows: stores } = await query(
       'SELECT id, name, location, latitude, longitude FROM stores WHERE id = ANY($1)',
       [storeIds]
@@ -448,20 +532,15 @@ export const acceptOrder = async (req, res, next) => {
       };
     });
 
-    // Sort pickup stops by proximity (nearest first)
-    const firstStore = stores.find(s => s.id === storeIds[0]);
-    if (firstStore?.latitude && firstStore?.longitude) {
-      pickupStops.sort((a, b) => {
-        if (!a.store_lat || !b.store_lat) return 0;
-        const distA = haversineKm(parseFloat(firstStore.latitude), parseFloat(firstStore.longitude), parseFloat(a.store_lat), parseFloat(a.store_lng));
-        const distB = haversineKm(parseFloat(firstStore.latitude), parseFloat(firstStore.longitude), parseFloat(b.store_lat), parseFloat(b.store_lng));
-        return (distA || 0) - (distB || 0);
-      });
+    // The driver-selected store leads the route. Keep the other store stops
+    // afterward in their existing order; navigation can optimize the remainder.
+    if (selectedStoreId != null) {
+      pickupStops.sort((a, b) => Number(b.store_id === selectedStoreId) - Number(a.store_id === selectedStoreId));
     }
 
     // Notify customer
-    const firstOrder = acceptedOrders[0];
-    if (firstOrder.user_id) {
+    const acceptedFirstOrder = acceptedOrders[0];
+    if (acceptedFirstOrder.user_id) {
       const { rows: rider } = await query('SELECT full_name FROM riders WHERE id = $1', [riderId]);
       const countText = acceptedOrders.length > 1
         ? `all ${acceptedOrders.length} orders from your delivery`
@@ -470,7 +549,7 @@ export const acceptOrder = async (req, res, next) => {
         title: 'Rider Accepted',
         message: `${rider[0]?.full_name || 'A rider'} has accepted ${countText}.`,
         pushBody: `Your order is accepted by ${rider[0]?.full_name || 'a rider'}.`,
-        data: { type: 'order_status', order_id: firstOrder.id, status: 'accepted' },
+        data: { type: 'order_status', order_id: acceptedFirstOrder.id, status: 'accepted' },
       });
     }
 
@@ -479,13 +558,21 @@ export const acceptOrder = async (req, res, next) => {
       data: {
         orders: acceptedOrders.map(o => ({ id: o.id, order_name: o.order_name, store_id: o.store_id, status: o.status })),
         pickup_stops: pickupStops,
-        delivery_address: firstOrder.delivery_address,
-        delivery_lat: firstOrder.delivery_lat,
-        delivery_lng: firstOrder.delivery_lng,
-        is_grouped: !!firstOrder.delivery_group_id,
+        delivery_address: acceptedFirstOrder.delivery_address,
+        delivery_lat: acceptedFirstOrder.delivery_lat,
+        delivery_lng: acceptedFirstOrder.delivery_lng,
+        first_pickup_store_id: selectedStoreId ?? pickupStops[0]?.store_id ?? null,
+        is_grouped: !!acceptedFirstOrder.delivery_group_id,
       },
     });
-  } catch (err) { next(err); }
+  } catch (err) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
+    next(err);
+  } finally {
+    client?.release();
+  }
 };
 
 export const startDelivery = async (req, res, next) => {
@@ -502,7 +589,19 @@ export const startDelivery = async (req, res, next) => {
     const order = rows[0];
 
     if (order.delivery_group_id) {
-      // Start ALL orders in the group
+      const { rows: groupOrders } = await query(
+        'SELECT status FROM customer_orders WHERE delivery_group_id = $1 AND rider_id = $2',
+        [order.delivery_group_id, riderId]
+      );
+      if (!groupOrders.length || groupOrders.some(item => item.status !== 'picked_up')) {
+        return res.status(409).json({
+          success: false,
+          message: 'Pick up every store order in this delivery before starting the customer dropoff',
+        });
+      }
+
+      // All store pickups are complete, so move the whole delivery group
+      // toward its single customer dropoff together.
       await query(
         "UPDATE customer_orders SET status = 'in_transit', updated_at = NOW() WHERE delivery_group_id = $1 AND rider_id = $2 AND status = 'picked_up'",
         [order.delivery_group_id, riderId]
@@ -542,17 +641,12 @@ export const pickupOrder = async (req, res, next) => {
     if (order.status !== 'accepted')
       return res.status(400).json({ success: false, message: 'Order must be accepted before pickup' });
 
-    if (order.delivery_group_id) {
-      await query(
-        "UPDATE customer_orders SET status = 'picked_up', updated_at = NOW() WHERE delivery_group_id = $1 AND rider_id = $2 AND status = 'accepted'",
-        [order.delivery_group_id, riderId]
-      );
-    } else {
-      await query(
-        "UPDATE customer_orders SET status = 'picked_up', updated_at = NOW() WHERE id = $1 AND rider_id = $2",
-        [req.params.id, riderId]
-      );
-    }
+    // Each store has its own order row inside a multi-store delivery group.
+    // Mark only this store as picked up; the app repeats this for each stop.
+    await query(
+      "UPDATE customer_orders SET status = 'picked_up', updated_at = NOW() WHERE id = $1 AND rider_id = $2 AND status = 'accepted'",
+      [order.id, riderId]
+    );
 
     if (order.user_id) {
       const { rows: stores } = await query(
