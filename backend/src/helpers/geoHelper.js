@@ -2,10 +2,6 @@ const EARTH_RADIUS_KM = 6371;
 
 export function haversineKm(lat1, lng1, lat2, lng2) {
   if (lat1 == null || lng1 == null || lat2 == null || lng2 == null) return null;
-  [lat1, lng1, lat2, lng2] = [lat1, lng1, lat2, lng2].map(Number);
-  if (![lat1, lng1, lat2, lng2].every(Number.isFinite) ||
-      Math.abs(lat1) > 90 || Math.abs(lat2) > 90 ||
-      Math.abs(lng1) > 180 || Math.abs(lng2) > 180) return null;
   const toRad = (deg) => (deg * Math.PI) / 180;
   const dLat = toRad(lat2 - lat1);
   const dLng = toRad(lng2 - lng1);
@@ -22,8 +18,8 @@ const AVG_SPEED_KMH = 25;
 const ARRIVED_THRESHOLD_KM = 0.05;
 
 export function computeEtaMinutes(distanceKm) {
-  if (distanceKm == null || !Number.isFinite(Number(distanceKm)) || Number(distanceKm) < 0) return null;
-  return Number(distanceKm) === 0 ? 0 : Math.max(1, Math.round((Number(distanceKm) / AVG_SPEED_KMH) * 60));
+  if (distanceKm == null) return null;
+  return Math.max(1, Math.round((distanceKm / AVG_SPEED_KMH) * 60));
 }
 
 export function hasArrived(distanceKm) {

@@ -2,8 +2,7 @@ import { pool, query } from '../../config/db.js';
 import { resolveRiderId } from '../../helpers/riderHelper.js';
 import { sendOrderStatusEmail } from '../../helpers/emailHelper.js';
 import { notifyUser } from '../../helpers/notifyHelper.js';
-import { computeEtaMinutes, haversineKm } from '../../helpers/geoHelper.js';
-import { getRouteDirections } from '../../helpers/directionHelper.js';
+import { haversineKm } from '../../helpers/geoHelper.js';
 
 async function notifyOrderStatus(order, status) {
   try {
@@ -191,15 +190,6 @@ export const updateStatus = async (req, res, next) => {
 
 export const getAvailableOrders = async (req, res, next) => {
   try {
-    const riderId = await resolveRiderId(req.user.id);
-    let riderLocation = null;
-    if (riderId) {
-      const { rows: riderRows } = await query(
-        'SELECT current_lat, current_lng FROM riders WHERE id = $1',
-        [riderId]
-      );
-      if (riderRows.length) riderLocation = riderRows[0];
-    }
     const { page = 1, limit = 10 } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
 
@@ -240,7 +230,6 @@ export const getAvailableOrders = async (req, res, next) => {
     );
     const total = parseInt(totalResult.rows[0].total);
 
-    const routeEstimateTasks = [];
     // Enrich with store and user info
     for (const order of rows) {
       order.orderName = order.order_name;
@@ -251,37 +240,6 @@ export const getAvailableOrders = async (req, res, next) => {
         [order.store_ids]
       );
       order.stores = stores;
-
-      // Available orders are estimated from the rider's current position to
-      // the first pickup stop. The app uses this same stop for the card.
-      const pickup = stores[0];
-      const rawCoordinates = [
-        riderLocation?.current_lat,
-        riderLocation?.current_lng,
-        pickup?.latitude,
-        pickup?.longitude,
-      ];
-      const [riderLat, riderLng, pickupLat, pickupLng] = rawCoordinates.map(Number);
-      if (rawCoordinates.every((value) => value != null && value !== '') &&
-          [riderLat, riderLng, pickupLat, pickupLng].every(Number.isFinite)) {
-        routeEstimateTasks.push((async () => {
-          const route = await getRouteDirections(riderLat, riderLng, pickupLat, pickupLng);
-          if (route) {
-            order.distance_km = route.distance_km;
-            order.eta_minutes = route.duration_minutes;
-            order.estimate_source = route.source;
-            return;
-          }
-          const distanceKm = haversineKm(riderLat, riderLng, pickupLat, pickupLng);
-          order.distance_km = distanceKm == null ? null : Number(distanceKm.toFixed(2));
-          order.eta_minutes = computeEtaMinutes(distanceKm);
-          order.estimate_source = distanceKm == null ? null : 'straight_line';
-        })());
-      } else {
-        order.distance_km = null;
-        order.eta_minutes = null;
-        order.estimate_source = null;
-      }
 
       // Get user details
       if (order.user_id) {
@@ -326,8 +284,6 @@ export const getAvailableOrders = async (req, res, next) => {
       }
     }
 
-    await Promise.all(routeEstimateTasks);
-
     res.json({
       success: true,
       data: rows,
@@ -343,7 +299,7 @@ export const getActiveOrders = async (req, res, next) => {
 
     const { rows } = await query(
       `SELECT co.id, co.order_name, co.total_price, co.delivery_address, co.delivery_lat, co.delivery_lng,
-        co.pickup_address, co.pickup_sequence, co.delivery_group_id, co.store_id, co.notes, co.status, co.created_at,
+        co.pickup_address, co.pickup_sequence, co.delivery_group_id, co.store_id, co.notes, co.status, co.created_at, co.updated_at,
         s.name AS store_name, s.location AS store_location, s.latitude AS store_lat, s.longitude AS store_lng,
         u.name AS user_name, u.phone AS user_phone,
         (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = co.id) AS items_count,
@@ -359,11 +315,87 @@ export const getActiveOrders = async (req, res, next) => {
       [riderId]
     );
 
+    // Each non-NULL delivery_group_id represents one checkout. Historical rows
+    // without a group ID stay independent and receive a response-only ID.
+    const deliveries = new Map();
     for (const order of rows) {
-      order.orderName = order.order_name;
+      const isLegacy = order.delivery_group_id == null;
+      const deliveryId = isLegacy
+        ? `legacy-order-${order.id}`
+        : String(order.delivery_group_id);
+
+      if (!deliveries.has(deliveryId)) {
+        deliveries.set(deliveryId, {
+          id: deliveryId,
+          delivery_group_id: isLegacy ? null : order.delivery_group_id,
+          type: 'delivery_group',
+          order_name: isLegacy ? order.order_name : 'Customer delivery',
+          delivery_address: order.delivery_address,
+          delivery_lat: order.delivery_lat,
+          delivery_lng: order.delivery_lng,
+          user_name: order.user_name,
+          user_phone: order.user_phone,
+          created_at: order.created_at,
+          store_orders: [],
+        });
+      }
+
+      deliveries.get(deliveryId).store_orders.push({
+        id: order.id,
+        order_name: order.order_name,
+        store_id: order.store_id,
+        store_name: order.store_name,
+        store_location: order.store_location,
+        store_lat: order.store_lat,
+        store_lng: order.store_lng,
+        pickup_address: order.pickup_address,
+        pickup_sequence: order.pickup_sequence,
+        delivery_group_id: order.delivery_group_id,
+        status: order.status,
+        total_price: order.total_price,
+        notes: order.notes,
+        created_at: order.created_at,
+        updated_at: order.updated_at,
+        items_count: Number(order.items_count),
+        items: order.items,
+      });
     }
 
-    res.json({ success: true, data: rows });
+    const data = [...deliveries.values()];
+    for (const delivery of data) {
+      delivery.store_orders.sort((a, b) => {
+        if (a.pickup_sequence == null && b.pickup_sequence != null) return 1;
+        if (a.pickup_sequence != null && b.pickup_sequence == null) return -1;
+        if (a.pickup_sequence != null && b.pickup_sequence != null && a.pickup_sequence !== b.pickup_sequence) {
+          return a.pickup_sequence - b.pickup_sequence;
+        }
+        return Number(a.id) - Number(b.id);
+      });
+
+      // customer_orders.total_price is DECIMAL(10,2). Sum as integer cents so
+      // grouping does not introduce binary floating-point rounding artifacts.
+      const totalCents = delivery.store_orders.reduce((sum, child) => {
+        const amount = String(child.total_price ?? '0');
+        const [whole = '0', fraction = ''] = amount.split('.');
+        const cents = BigInt(whole) * 100n + BigInt((fraction + '00').slice(0, 2));
+        return sum + cents;
+      }, 0n);
+      delivery.total_price = `${totalCents / 100n}.${String(totalCents % 100n).padStart(2, '0')}`;
+      delivery.total_store_orders = delivery.store_orders.length;
+      const pickupCompletedStatuses = new Set([
+        'picked_up',
+        'in_transit',
+        'arrived',
+        'delivered',
+      ]);
+      delivery.picked_up_count = delivery.store_orders.filter(
+        order => pickupCompletedStatuses.has(order.status)
+      ).length;
+      delivery.remaining_pickup_count = delivery.total_store_orders - delivery.picked_up_count;
+      delivery.orderName = delivery.order_name;
+    }
+
+    res.json({ success: true, data });
   } catch (err) { next(err); }
 };
 
